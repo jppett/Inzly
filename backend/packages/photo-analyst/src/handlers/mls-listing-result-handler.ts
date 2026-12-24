@@ -92,11 +92,13 @@ export class MLSListingResultHandler {
     );
 
     try {
-      const { result: insights, usage, failures } = await this.analyst.analyse(
-        addressRequestId,
-        photoUrls,
-        { permits, property },
-      );
+      // per-category is the calibrated default. per-photo is far cheaper and
+      // faster but has not yet been scored against the reviewer's notes — see
+      // docs/SPEED_AND_COST.md before switching it on for real traffic.
+      const perPhoto = process.env.PHOTO_ANALYSIS_MODE === 'per-photo';
+      const { result: insights, usage, failures } = perPhoto
+        ? await this.analyst.analysePerPhoto(addressRequestId, photoUrls, { permits, property })
+        : await this.analyst.analyse(addressRequestId, photoUrls, { permits, property });
 
       const stored = await repo.create(insights);
 
@@ -117,7 +119,7 @@ export class MLSListingResultHandler {
       );
       if (failures.length > 0) {
         console.warn(
-          `⚠️ [photo-analyst] ${failures.length} categories failed: ${failures
+          `⚠️ [photo-analyst] ${failures.length} ${perPhoto ? 'photographs' : 'categories'} failed: ${failures
             .map((f) => f.category)
             .join(', ')}`,
         );

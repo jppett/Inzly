@@ -1,5 +1,6 @@
 import type { AgentCategoryResponse } from '@bones-report/shared';
 import type { PhotoRef } from '@bones-report/shared';
+import type { PhotoPassResult } from '../photo-pass/schema.js';
 
 export interface VisionRequest {
   /** Model to use for this call. Falls back to the provider's default. */
@@ -22,6 +23,50 @@ export interface VisionUsage {
 
 export interface VisionResponse {
   result: AgentCategoryResponse;
+  usage?: VisionUsage;
+}
+
+/** One photograph, examined on its own across every category. */
+export interface PhotoPassRequest {
+  model?: string;
+  /** Identical for every photograph of every property — the cache anchor. */
+  systemPrompt: string;
+  photo: PhotoRef;
+  /** Property-specific text, sent after the image. */
+  brief: string;
+}
+
+export interface PhotoPassResponse {
+  result: PhotoPassResult;
+  model: string;
+  usage?: VisionUsage;
+}
+
+/**
+ * A call that was answered but could not be used. The tokens were still spent,
+ * so the usage travels with the error and the run's cost stays honest.
+ */
+export class UnusableResponseError extends Error {
+  constructor(
+    message: string,
+    readonly model: string,
+    readonly usage: VisionUsage,
+  ) {
+    super(message);
+    this.name = 'UnusableResponseError';
+  }
+}
+
+/** Text-only request to find repeated findings across photographs. */
+export interface DedupeRequest {
+  model?: string;
+  systemPrompt: string;
+  findings: string;
+}
+
+export interface DedupeResponse {
+  duplicates: Array<{ id: string; of: string }>;
+  model: string;
   usage?: VisionUsage;
 }
 
@@ -52,4 +97,13 @@ export interface VisionProvider {
    * absent, so batching is a cost optimisation, never a requirement.
    */
   analyzeBatch?(items: BatchItem[], onProgress?: (status: string) => void): Promise<Map<string, BatchItemOutcome>>;
+  /** One photograph, every category. The unit of work in the per-photo path. */
+  analyzePhoto(request: PhotoPassRequest): Promise<PhotoPassResponse>;
+  /**
+   * Find findings that repeat each other across photographs.
+   *
+   * Optional: without it the per-photo path keeps every finding, which is
+   * noisier but never wrong.
+   */
+  dedupe?(request: DedupeRequest): Promise<DedupeResponse>;
 }

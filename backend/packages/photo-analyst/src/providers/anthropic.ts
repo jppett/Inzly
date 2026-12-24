@@ -1,6 +1,13 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { AgentCategoryResponseSchema } from '@bones-report/shared';
 import { AGENT_RESPONSE_JSON_SCHEMA } from '../agents/response-schema.js';
+import {
+  PHOTO_PASS_JSON_SCHEMA,
+  EDITOR_JSON_SCHEMA,
+  EditorResponseSchema,
+  parsePhotoPassResult,
+} from '../photo-pass/schema.js';
+import { UnusableResponseError } from './types.js';
 import type {
   VisionProvider,
   VisionRequest,
@@ -8,14 +15,26 @@ import type {
   VisionUsage,
   BatchItem,
   BatchItemOutcome,
+  PhotoPassRequest,
+  PhotoPassResponse,
+  DedupeRequest,
+  DedupeResponse,
 } from './types.js';
+
+type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 export interface AnthropicVisionOptions {
   apiKey?: string;
   model?: string;
   maxTokens?: number;
   /** Trades cost against thoroughness. */
-  effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+  effort?: Effort;
+  /** Per-photo pass: model, effort and output ceiling. */
+  photoModel?: string;
+  photoEffort?: Effort;
+  photoMaxTokens?: number;
+  /** Editor that removes repeats after the per-photo pass. Defaults to the photo model. */
+  editorModel?: string;
   /** How often to poll a submitted batch. */
   batchPollIntervalMs?: number;
   /** Give up waiting on a batch after this long. */
@@ -23,6 +42,15 @@ export interface AnthropicVisionOptions {
 }
 
 const DEFAULT_MODEL = 'claude-opus-5';
+/**
+ * The per-photo pass is one small image and a bounded question, asked dozens of
+ * times at once while someone may be watching a progress screen — the cheapest,
+ * fastest tier at low effort is the starting point, to be raised only where
+ * calibration shows it misses things.
+ */
+export const DEFAULT_PHOTO_MODEL = 'claude-haiku-5-5';
+const DEFAULT_PHOTO_EFFORT: Effort = 'low';
+const PHOTO_REQUEST_TIMEOUT_MS = 120_000;
 const DEFAULT_BATCH_POLL_INTERVAL_MS = 15_000;
 const DEFAULT_BATCH_MAX_WAIT_MS = 30 * 60_000;
 
@@ -32,7 +60,11 @@ export class AnthropicVisionProvider implements VisionProvider {
 
   private readonly client: Anthropic;
   private readonly maxTokens: number;
-  private readonly effort: NonNullable<AnthropicVisionOptions['effort']>;
+  private readonly effort: Effort;
+  private readonly photoModel: string;
+  private readonly photoEffort: Effort;
+  private readonly photoMaxTokens: number;
+  private readonly editorModel: string;
   private readonly batchPollIntervalMs: number;
   private readonly batchMaxWaitMs: number;
 
@@ -43,6 +75,11 @@ export class AnthropicVisionProvider implements VisionProvider {
     this.model = options.model ?? process.env.VISION_MODEL ?? DEFAULT_MODEL;
     this.maxTokens = options.maxTokens ?? 16000;
     this.effort = options.effort ?? (process.env.VISION_EFFORT as never) ?? 'high';
+    this.photoModel = options.photoModel ?? process.env.PHOTO_MODEL ?? DEFAULT_PHOTO_MODEL;
+    this.photoEffort =
+      options.photoEffort ?? (process.env.PHOTO_EFFORT as Effort | undefined) ?? DEFAULT_PHOTO_EFFORT;
+    this.photoMaxTokens = options.photoMaxTokens ?? 6000;
+    this.editorModel = options.editorModel ?? process.env.EDITOR_MODEL ?? this.photoModel;
     this.batchPollIntervalMs = options.batchPollIntervalMs ?? DEFAULT_BATCH_POLL_INTERVAL_MS;
     this.batchMaxWaitMs = options.batchMaxWaitMs ?? DEFAULT_BATCH_MAX_WAIT_MS;
   }
@@ -132,6 +169,101 @@ export class AnthropicVisionProvider implements VisionProvider {
     return this.parseResponse(response);
   }
 
+  async analyzePhoto(request: PhotoPassRequest): Promise<PhotoPassResponse> {
+    const model = request.model ?? this.photoModel;
+    const response = await this.client.messages.create(
+      {
+        model,
+        max_tokens: this.photoMaxTokens,
+        thinking: { type: 'adaptive' },
+        output_config: {
+          effort: this.photoEffort,
+          format: { type: 'json_schema', schema: PHOTO_PASS_JSON_SCHEMA as never },
+        },
+        // No property-specific content, so every photograph of every house
+        // reads the same cache entry.
+        system: [
+          { type: 'text', text: request.systemPrompt, cache_control: { type: 'ephemeral' } },
+        ],
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'image', source: { type: 'url', url: request.photo.url } },
+              { type: 'text', text: request.brief },
+            ],
+          },
+        ],
+      },
+      { timeout: PHOTO_REQUEST_TIMEOUT_MS },
+    );
+
+    try {
+      return {
+        result: parsePhotoPassResult(JSON.parse(this.textOf(response, 'Photo pass'))),
+        model,
+        usage: usageOf(response),
+      };
+    } catch (error) {
+      throw new UnusableResponseError(
+        error instanceof Error ? error.message : 'Unusable photo pass response',
+        model,
+        usageOf(response),
+      );
+    }
+  }
+
+  async dedupe(request: DedupeRequest): Promise<DedupeResponse> {
+    const model = request.model ?? this.editorModel;
+    const response = await this.client.messages.create(
+      {
+        model,
+        max_tokens: 4000,
+        thinking: { type: 'adaptive' },
+        output_config: {
+          effort: 'low',
+          format: { type: 'json_schema', schema: EDITOR_JSON_SCHEMA as never },
+        },
+        system: [
+          { type: 'text', text: request.systemPrompt, cache_control: { type: 'ephemeral' } },
+        ],
+        messages: [{ role: 'user', content: request.findings }],
+      },
+      { timeout: PHOTO_REQUEST_TIMEOUT_MS },
+    );
+
+    try {
+      const parsed = EditorResponseSchema.parse(JSON.parse(this.textOf(response, 'Editor')));
+      return { duplicates: parsed.duplicates, model, usage: usageOf(response) };
+    } catch (error) {
+      throw new UnusableResponseError(
+        error instanceof Error ? error.message : 'Unusable editor response',
+        model,
+        usageOf(response),
+      );
+    }
+  }
+
+  private textOf(response: Anthropic.Message, who: string): string {
+    if (response.stop_reason === 'refusal') {
+      throw new Error(
+        `${who} declined the request: ${response.stop_details?.explanation ?? 'no explanation given'}`,
+      );
+    }
+    const text = response.content
+      .filter((block): block is Anthropic.TextBlock => block.type === 'text')
+      .map((block) => block.text)
+      .join('');
+    if (!text.trim()) {
+      throw new Error(
+        response.stop_reason === 'max_tokens'
+          ? `${who} hit max_tokens before producing output`
+          : `${who} returned no text content (stop_reason: ${response.stop_reason})`,
+      );
+    }
+    return text;
+  }
+
   /**
    * Submit every item as one Message Batch and wait for it to finish.
    *
@@ -199,6 +331,15 @@ export class AnthropicVisionProvider implements VisionProvider {
 
     return outcomes;
   }
+}
+
+function usageOf(response: Anthropic.Message): VisionUsage {
+  return {
+    inputTokens: response.usage.input_tokens ?? 0,
+    outputTokens: response.usage.output_tokens ?? 0,
+    cacheReadTokens: response.usage.cache_read_input_tokens ?? 0,
+    cacheWriteTokens: response.usage.cache_creation_input_tokens ?? 0,
+  };
 }
 
 function sleep(ms: number): Promise<void> {

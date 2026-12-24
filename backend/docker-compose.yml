@@ -176,6 +176,9 @@ services:
       - VISION_MODEL=${VISION_MODEL:-claude-opus-5}
       - VISION_EFFORT=${VISION_EFFORT:-high}
       - CATEGORY_MODEL=${CATEGORY_MODEL:-claude-sonnet-5}
+      - PHOTO_ANALYSIS_MODE=${PHOTO_ANALYSIS_MODE:-per-category}
+      - PHOTO_MODEL=${PHOTO_MODEL:-claude-haiku-5-5}
+      - PHOTO_EFFORT=${PHOTO_EFFORT:-low}
       - LOG_LEVEL=${LOG_LEVEL:-info}
     volumes:
       - ./packages/photo-analyst:/app/packages/photo-analyst

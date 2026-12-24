@@ -1,5 +1,12 @@
 import type { AgentCategoryResponse } from '@bones-report/shared';
-import type { VisionProvider, VisionRequest, VisionResponse } from './types.js';
+import { INSIGHT_CATEGORIES } from '@bones-report/shared';
+import type {
+  VisionProvider,
+  VisionRequest,
+  VisionResponse,
+  PhotoPassRequest,
+  PhotoPassResponse,
+} from './types.js';
 
 /**
  * Deterministic stand-in so the whole pipeline runs with no credentials.
@@ -69,6 +76,41 @@ export class MockVisionProvider implements VisionProvider {
         summary: `Mock assessment (${rating}). Not a real inspection.`,
         insights,
       },
+    };
+  }
+
+  /** Mostly silent, like a real listing: most photographs warrant nothing. */
+  async analyzePhoto(request: PhotoPassRequest): Promise<PhotoPassResponse> {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const random = seeded(hash(request.photo.url));
+    const category = INSIGHT_CATEGORIES[Math.floor(random() * INSIGHT_CATEGORIES.length)];
+    const count = random() < 0.6 ? 0 : 1 + Math.floor(random() * 2);
+
+    const insights: PhotoPassResponse['result']['insights'] = [];
+    for (let i = 0; i < count; i += 1) {
+      const severity = pickSeverity(random());
+      insights.push({
+        category,
+        title: `Mock finding ${i + 1}`,
+        description:
+          'Placeholder finding produced by the mock vision provider. Set ANTHROPIC_API_KEY for real analysis.',
+        severity,
+        confidence: 'medium',
+        costEstimate:
+          severity === 'critical' || severity === 'warning'
+            ? { low: 500, high: 5000, unit: 'total', currency: 'USD', basis: 'Mock estimate' }
+            : null,
+        recommendedAction: 'No action — this is mock data.',
+        observed: 'Mock observation.',
+        inference: 'Mock inference.',
+        region: { x: 25, y: 25, width: 20, height: 20 },
+      });
+    }
+
+    return {
+      result: { scene: 'Mock scene', visible: [category], insights, discarded: 0 },
+      model: this.model,
     };
   }
 }

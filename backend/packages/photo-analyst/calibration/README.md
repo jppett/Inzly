@@ -58,6 +58,17 @@ old and new findings can be set side by side on identical photographs.
 the most expensive and the best test of whether the agents stay disciplined when
 given a lot to look at.
 
+## Measuring the per-photo path
+
+```bash
+ANTHROPIC_API_KEY=... ./calibration/measure-per-photo.sh
+```
+
+Runs Noble Cir and Camden through `--mode per-photo --summary`, then scores
+Noble against the reviewer's notes. Time, tokens and estimated cost are printed
+and recorded in each bundle's `run` field. See
+[docs/SPEED_AND_COST.md](../../../../docs/SPEED_AND_COST.md).
+
 ## Before spending
 
 ```bash

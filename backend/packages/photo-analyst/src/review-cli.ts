@@ -2,6 +2,9 @@
  * Calibration workflow.
  *
  *   review  — run the agents over a house and write a review bundle
+ *             --mode per-photo     one call per photograph (fast, cheap)
+ *             --mode per-category  one call per specialist (the default)
+ *             --summary            also run the Summary Agent and time it
  *   score   — measure a bundle against a reviewer's recorded verdicts
  *
  * Usage:
@@ -12,6 +15,8 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { PhotoAnalyst } from './services/analyst.js';
+import { SummaryAgent } from './summary/agent.js';
+import { addUsageFor, estimateCost } from './photo-pass/pricing.js';
 import { createVisionProvider } from './providers/index.js';
 import { loadPermits } from './services/permits.js';
 import {
@@ -22,7 +27,7 @@ import {
   formatExpectationsReport,
 } from './calibration/index.js';
 import { EXPERT_AGENTS } from './agents/definitions.js';
-import type { GoldenFile, ReviewBundle } from './calibration/types.js';
+import type { GoldenFile, ReviewBundle, RunMetrics } from './calibration/types.js';
 import type { ExpectationsFile } from './calibration/expectations.js';
 
 function arg(name: string): string | undefined {
@@ -49,10 +54,17 @@ async function review(): Promise<void> {
 
   // Say what this will cost before spending it. Every run is a full pass over
   // the photos, so the call count is the number that matters.
+  const mode = arg('mode') === 'per-photo' ? 'per-photo' : 'per-category';
+  if (arg('mode') && arg('mode') !== mode) {
+    console.error(`Unknown --mode '${arg('mode')}'. Use per-photo or per-category.`);
+    process.exit(1);
+  }
   const calls = EXPERT_AGENTS.reduce((n, a) => n + a.runs, 0);
   console.log(
-    `${urls.length} photos · ${EXPERT_AGENTS.length} agents · ${calls} model calls\n` +
-      `Photos are sent once and cached, so only the first call pays full image cost.`,
+    mode === 'per-photo'
+      ? `${urls.length} photos · per-photo mode · ${urls.length} photo calls + 1 editor call`
+      : `${urls.length} photos · ${EXPERT_AGENTS.length} agents · ${calls} model calls\n` +
+          `Photos are sent once and cached, so only the first call pays full image cost.`,
   );
 
   if (process.argv.includes('--dry-run')) {
@@ -81,25 +93,91 @@ async function review(): Promise<void> {
   const provider = createVisionProvider();
   const analyst = new PhotoAnalyst(provider);
 
-  console.log(`\nAnalysing with ${provider.model}...`);
+  console.log(`\nAnalysing (${mode})...`);
   const started = Date.now();
-  const outcome = await analyst.analyse(randomUUID(), urls, {
-    maxPhotos: urls.length,
-    permits,
-    property,
-  });
+  const analyseOptions = { maxPhotos: urls.length, permits, property };
+  const addressRequestId = randomUUID();
+  const outcome =
+    mode === 'per-photo'
+      ? await analyst.analysePerPhoto(addressRequestId, urls, analyseOptions, (event) => {
+          if (event.stage === 'photo') {
+            const at = ((Date.now() - started) / 1000).toFixed(1).padStart(5);
+            console.log(
+              `  ${at}s  ${String(event.done).padStart(2)}/${event.total}  ` +
+                `${(event.photo.label ?? '').padEnd(9)} ${event.scene.padEnd(24)} ${event.findings || '·'}`,
+            );
+          } else if (event.stage === 'editing') {
+            console.log(`  editing ${event.candidates} candidate findings...`);
+          }
+        })
+      : await analyst.analyse(addressRequestId, urls, analyseOptions);
+  const analysisSeconds = (Date.now() - started) / 1000;
+
+  const usageByModel = structuredClone(outcome.usageByModel);
+  let summaryMetrics: RunMetrics['summary'];
+  if (process.argv.includes('--summary')) {
+    const agent = new SummaryAgent();
+    console.log(`\nSummarising with ${agent.model}...`);
+    const summaryStarted = Date.now();
+    const { result: summary, usage } = await agent.summariseWithUsage(
+      {
+        ...outcome.result,
+        id: randomUUID(),
+        created_at: new Date().toISOString(),
+        status: outcome.result.status ?? 'completed',
+      },
+      permits.length ? ({ permits } as never) : null,
+    );
+    addUsageFor(usageByModel, agent.model, usage);
+    summaryMetrics = {
+      model: agent.model,
+      seconds: (Date.now() - summaryStarted) / 1000,
+      headline: summary.headline,
+      overallCondition: summary.overallCondition,
+    };
+  }
+
+  const cost = estimateCost(usageByModel);
+  const run: RunMetrics = {
+    mode,
+    analysisSeconds,
+    photoPassSeconds: outcome.timings ? outcome.timings.photoPassMs / 1000 : undefined,
+    editorSeconds: outcome.timings ? outcome.timings.editorMs / 1000 : undefined,
+    editor: outcome.editor,
+    summary: summaryMetrics,
+    usageByModel,
+    estimatedCostUsd: cost.totalUsd,
+    unpriced: cost.unpriced,
+    failures: outcome.failures.length,
+  };
+
   // outcome.result.model reflects the models each category actually used,
   // which can differ from the provider's own static default once agents run
   // on different tiers — provider.model here would silently mislabel the bundle.
-  const bundle = toReviewBundle(outcome, label, outcome.result.model ?? provider.model);
+  const bundle = toReviewBundle(outcome, label, outcome.result.model ?? provider.model, run);
 
   mkdirSync(dirname(resolve(out)), { recursive: true });
   writeFileSync(resolve(out), JSON.stringify(bundle, null, 2));
 
   console.log(
     `\n${bundle.insights.length} findings across ${bundle.categories.length} categories ` +
-      `in ${((Date.now() - started) / 1000).toFixed(0)}s`,
+      `in ${analysisSeconds.toFixed(1)}s`,
   );
+  if (outcome.timings) {
+    console.log(
+      `  photo pass ${run.photoPassSeconds?.toFixed(1)}s · editor ${run.editorSeconds?.toFixed(1)}s` +
+        (outcome.editor
+          ? ` (${outcome.editor.removed} of ${outcome.editor.candidates} removed as repeats` +
+            `${outcome.editor.failed ? ', EDITOR FAILED' : ''})`
+          : ''),
+    );
+  }
+  if (summaryMetrics) {
+    console.log(`  summary ${summaryMetrics.seconds.toFixed(1)}s on ${summaryMetrics.model}`);
+  }
+  if (outcome.failures.length) {
+    console.log(`  ${outcome.failures.length} FAILED: ${outcome.failures.map((f) => f.category).join(', ')}`);
+  }
   console.log(
     `  ${bundle.summary.counts.critical} critical · ${bundle.summary.counts.warning} warning · ` +
       `${bundle.summary.counts.info} info · ${bundle.summary.counts.good} good`,
@@ -109,6 +187,18 @@ async function review(): Promise<void> {
   if (total > 0) {
     console.log(`  ${Math.round((cached / total) * 100)}% of input tokens served from cache`);
   }
+  for (const row of cost.byModel) {
+    const u = row.usage;
+    console.log(
+      `  ${row.model}: in ${u.inputTokens.toLocaleString()} · cached ${u.cacheReadTokens.toLocaleString()} · ` +
+        `cache-write ${u.cacheWriteTokens.toLocaleString()} · out ${u.outputTokens.toLocaleString()} · ` +
+        (row.usd === null ? 'unpriced' : `$${row.usd.toFixed(4)}`),
+    );
+  }
+  console.log(
+    `  estimated cost $${cost.totalUsd.toFixed(4)} at list prices` +
+      (cost.unpriced.length ? ` (excludes ${cost.unpriced.join(', ')})` : ''),
+  );
   console.log(`\nWrote ${out}`);
   console.log('Next: publish it for review, then record verdicts as a golden file.');
 }

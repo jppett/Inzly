@@ -63,6 +63,32 @@ export interface ReviewBundle {
     counts: Record<InsightSeverity, number>;
     estimatedCostRange?: { low: number; high: number; currency: string } | null;
   };
+  /**
+   * What the run took to produce. Absent on bundles recorded before this
+   * existed, which is why the first model comparison could report quality
+   * but not cost.
+   */
+  run?: RunMetrics;
+}
+
+export interface RunMetrics {
+  mode: 'per-category' | 'per-photo';
+  /** Wall-clock seconds for the photo analysis itself. */
+  analysisSeconds: number;
+  /** Per-photo mode: the parallel photo pass, then the editor. */
+  photoPassSeconds?: number;
+  editorSeconds?: number;
+  editor?: { candidates: number; removed: number; failed: boolean };
+  /** Summary Agent, when it was run alongside. */
+  summary?: { model: string; seconds: number; headline: string; overallCondition: string };
+  usageByModel: Record<
+    string,
+    { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number }
+  >;
+  /** At list prices; models missing from the price table are in `unpriced`. */
+  estimatedCostUsd: number;
+  unpriced: string[];
+  failures: number;
 }
 
 /**

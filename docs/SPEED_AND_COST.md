@@ -139,6 +139,79 @@ permits, other things already key off it, and RentCast + MLS are typically
 ready well before photo analysis finishes. Making `processed` wait on the
 summary would slow down a signal nothing asked it to depend on.
 
+## The per-photo path (built, not yet measured)
+
+Everything above tunes the category path: 17 specialists, each sent every
+photograph. Its floor was measured on Camden at full parallelism — **222
+seconds** for the category agents alone, on Sonnet — and no amount of
+concurrency moves it, because the time is in each call, not in the queue. Each
+call reads 30 photographs and reasons about all of them at high effort.
+
+`PhotoAnalyst.analysePerPhoto()` divides the work the other way:
+
+```
+photos ──► one call per photograph, all at once      claude-haiku-5-5, low effort
+              "what does a buyer need to know         system prompt identical for
+               about this photograph?" (max 3)        every photo of every house
+                        │
+                        ▼
+           editor: one text-only call                 removes repeats across
+           "say each thing once"                      photographs; fails open
+                        │
+                        ▼
+           PropertyInsightsResult  (same shape as the category path)
+```
+
+Why this should be both faster and cheaper:
+
+- **Each photograph is read once**, not 19 times.
+- **The wait is the slowest single-photo call**, not a 30-image reasoning call.
+- **The model is 20x cheaper per token** — Haiku 5.5 lists at $0.10 / $0.50 per
+  million tokens against Sonnet 5's $2 / $10.
+- **The prompt is shared across properties.** The system prompt carries no
+  property data (price, permits and photo position go in the user turn, after
+  the image), so one cache entry serves all traffic rather than one per house.
+- **Progress is real.** `onProgress` fires as each photograph returns, with the
+  scene it showed ("Kitchen", "Front exterior") — the feed for a "evaluating
+  the kitchen…" screen, and markers can be placed before the run finishes.
+
+The category briefs in `agents/definitions.ts` are reused verbatim as the
+per-photo prompt's category notes, so a calibration rule fixed there applies to
+both paths.
+
+What it gives up, and how each is handled:
+
+| Lost | Handled by |
+| --- | --- |
+| Cross-photo context — a single-photo call cannot know the deck was already reported | The editor step. It fails open: an editor error keeps every finding |
+| A specialist's paragraph per category | Category assessments are derived from the findings (`deriveAssessments`) |
+| A stronger model's eye for subtle detail | Nothing yet — this is the thing to measure |
+
+**None of the speed, cost or quality claims above are measured.** The path is
+verified against the mock provider and a local stand-in for the API (request
+shape, parsing, salvage of malformed findings, editor wiring, cost accounting),
+not against the real one. Before it carries traffic:
+
+```bash
+cd backend/packages/photo-analyst
+ANTHROPIC_API_KEY=... ./calibration/measure-per-photo.sh
+```
+
+That runs Noble Cir and Camden through the per-photo path with the Summary
+Agent, prints wall-clock time, tokens and cost per model, and scores Noble
+against the reviewer's notes (`noble-cir.expectations.json`). The numbers land
+in each bundle's `run` field. Compare recall and silence against the category
+path before switching; if Haiku misses too much, `PHOTO_MODEL` and
+`PHOTO_EFFORT` raise the tier without touching code.
+
+Switch a deployment with `PHOTO_ANALYSIS_MODE=per-photo`. The default stays
+`per-category` until the measurement is in.
+
+One finding from building this: **downscaling photographs is not worth doing.**
+Camden's are 800x534 and Noble's 1536x1022; at Haiku prices a full-size
+photograph costs a few hundredths of a cent, and the detail is what catches
+things like a chip in a countertop.
+
 ## What "instant" still cannot promise
 
 None of this makes analysis instant for an address that has never been seen

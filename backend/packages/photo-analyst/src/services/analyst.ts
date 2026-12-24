@@ -15,7 +15,12 @@ import { SHARED_RUBRIC, OUTPUT_CONTRACT } from '../agents/rubric.js';
 import { DEFAULT_CATEGORY_MODEL } from '../agents/definitions.js';
 import { permitContext } from '../agents/permit-context.js';
 import type { VisionProvider, VisionUsage, VisionRequest, BatchItem, BatchItemOutcome } from '../providers/index.js';
+import { UnusableResponseError } from '../providers/index.js';
 import { reconcileCategory, severityRank } from './reconcile.js';
+import { PHOTO_PASS_SYSTEM_PROMPT, EDITOR_SYSTEM_PROMPT, photoPermitContext } from '../photo-pass/prompt.js';
+import { addUsageFor, type UsageByModel } from '../photo-pass/pricing.js';
+import type { PhotoPassResult } from '../photo-pass/schema.js';
+import { INSIGHT_CATEGORIES } from '@bones-report/shared';
 
 export interface AnalyseOptions {
   /** Cap on photos sent to each agent. Every photo is billed on every run. */
@@ -50,8 +55,20 @@ export interface PropertyContext {
 export interface AnalyseOutcome {
   result: CreatePropertyInsightsResultInput;
   usage: VisionUsage;
+  /** The same usage split by model, so a run's cost can be priced. */
+  usageByModel: UsageByModel;
   failures: Array<{ category: string; error: string }>;
+  /** Per-photo path only: where the wall-clock time went. */
+  timings?: { photoPassMs: number; editorMs: number; totalMs: number };
+  /** Per-photo path only: what the editor did. */
+  editor?: { candidates: number; removed: number; failed: boolean };
 }
+
+/** Emitted by `analysePerPhoto` as work completes — the feed for a progress screen. */
+export type PhotoPassProgress =
+  | { stage: 'photo'; done: number; total: number; photo: PhotoRef; scene: string; findings: number }
+  | { stage: 'editing'; candidates: number }
+  | { stage: 'done'; findings: number };
 
 /** One (agent, run) unit of work — the thing both execution paths schedule. */
 interface PlannedRequest {
@@ -63,6 +80,10 @@ interface PlannedRequest {
 
 const DEFAULT_MAX_PHOTOS = 20;
 const DEFAULT_CONCURRENCY = 4;
+// Per-photo calls are small and independent, so the limits are set by the API
+// account's rate limit rather than by cost.
+const DEFAULT_PER_PHOTO_MAX_PHOTOS = 80;
+const DEFAULT_PER_PHOTO_CONCURRENCY = 32;
 const DEFAULT_MAX_PER_PHOTO = 3;
 
 export class PhotoAnalyst {
@@ -78,6 +99,7 @@ export class PhotoAnalyst {
 
     const manifest = buildManifest(photos);
     const usage = emptyUsage();
+    const usageByModel: UsageByModel = {};
     const failures: Array<{ category: string; error: string }> = [];
     const assessments: CategoryAssessment[] = [];
     const insights: PropertyInsight[] = [];
@@ -92,6 +114,7 @@ export class PhotoAnalyst {
           );
           runs.push(response.result);
           addUsage(usage, response.usage);
+          addUsageFor(usageByModel, agent.model ?? DEFAULT_CATEGORY_MODEL, response.usage);
         } catch (error) {
           console.error(`❌ [photo-analyst] ${agent.category} run ${i + 1} failed:`, error);
         }
@@ -107,7 +130,198 @@ export class PhotoAnalyst {
     if (first) await runOne(first);
     await inBatches(rest, options.concurrency ?? DEFAULT_CONCURRENCY, runOne);
 
-    return this.assemble(addressRequestId, photos, agents, assessments, insights, failures, usage, options);
+    return this.assemble(addressRequestId, photos, agents.length, assessments, insights, failures, usage, usageByModel, options);
+  }
+
+  /**
+   * One call per photograph instead of one per category.
+   *
+   * The category path sends every photograph to every specialist, so a
+   * 30-photo listing is read 19 times by a model reasoning over all of it at
+   * once — minutes of wall-clock and most of the cost. Here each photograph
+   * is read once, on its own, by a small fast model asked what a buyer needs
+   * to know about it; the calls are independent, so the wait is the slowest
+   * single photograph rather than the sum of the specialists.
+   *
+   * What a single-photo call cannot do is "say each thing once", so a
+   * text-only editor runs afterwards to remove repeats across photographs.
+   *
+   * `onProgress` fires as each photograph returns, which is what lets the app
+   * show real progress and place markers before the whole run has finished.
+   */
+  async analysePerPhoto(
+    addressRequestId: string,
+    photoUrls: string[],
+    options: AnalyseOptions = {},
+    onProgress?: (event: PhotoPassProgress) => void,
+  ): Promise<AnalyseOutcome> {
+    const started = Date.now();
+    const { photos, empty } = this.plan(addressRequestId, photoUrls, {
+      ...options,
+      maxPhotos: options.maxPhotos ?? DEFAULT_PER_PHOTO_MAX_PHOTOS,
+    });
+    if (empty) return empty;
+
+    const usage = emptyUsage();
+    const usageByModel: UsageByModel = {};
+    const failures: Array<{ category: string; error: string }> = [];
+    const context = propertyContext(options.property) + photoPermitContext(options.permits);
+    const perPhoto = new Map<string, PhotoPassResult>();
+    let model = this.provider.model;
+    let done = 0;
+    const countSpend = (error: unknown) => {
+      if (!(error instanceof UnusableResponseError)) return;
+      addUsage(usage, error.usage);
+      addUsageFor(usageByModel, error.model, error.usage);
+    };
+
+    await pooled(photos, options.concurrency ?? DEFAULT_PER_PHOTO_CONCURRENCY, async (photo, index) => {
+      const request = {
+        systemPrompt: PHOTO_PASS_SYSTEM_PROMPT,
+        photo,
+        brief:
+          `This is photograph ${index + 1} of ${photos.length} in the listing.` +
+          `${context}\n\nReturn the JSON object described under "Output".`,
+      };
+
+      try {
+        // One retry: a malformed response from a small model is usually a
+        // one-off, and a photograph that fails is a photograph with no markers.
+        const response = await this.provider.analyzePhoto(request).catch((error) => {
+          countSpend(error);
+          return this.provider.analyzePhoto(request);
+        });
+        model = response.model;
+        addUsage(usage, response.usage);
+        addUsageFor(usageByModel, response.model, response.usage);
+        perPhoto.set(photo.id, response.result);
+      } catch (error) {
+        countSpend(error);
+        console.error(`❌ [photo-analyst] ${photo.label} failed:`, error);
+        failures.push({
+          category: photo.label ?? photo.id,
+          error: error instanceof Error ? error.message : 'Unknown error',
+        });
+      }
+
+      done += 1;
+      const result = perPhoto.get(photo.id);
+      onProgress?.({
+        stage: 'photo',
+        done,
+        total: photos.length,
+        photo,
+        scene: result?.scene ?? '',
+        findings: result?.insights.length ?? 0,
+      });
+    });
+    const photoPassMs = Date.now() - started;
+
+    // In listing order, so "the earlier photograph" means what a reader expects.
+    const candidates: PropertyInsight[] = [];
+    for (const photo of photos) {
+      for (const finding of perPhoto.get(photo.id)?.insights ?? []) {
+        const { observed, inference, region, ...rest } = finding;
+        candidates.push({
+          ...rest,
+          id: randomUUID(),
+          evidence: [{ photoId: photo.id, photoUrl: photo.url, observed, inference, region }],
+        });
+      }
+    }
+    const capped = capPerPhoto(candidates, options.maxPerPhoto ?? DEFAULT_MAX_PER_PHOTO);
+
+    const editorStarted = Date.now();
+    onProgress?.({ stage: 'editing', candidates: capped.length });
+    const edited = await this.removeRepeats(capped, photos, perPhoto, usage, usageByModel);
+    const editorMs = Date.now() - editorStarted;
+
+    const assessments = deriveAssessments(edited.insights, photos, perPhoto, model);
+    const outcome = this.assemble(
+      addressRequestId,
+      photos,
+      photos.length,
+      assessments,
+      edited.insights,
+      failures,
+      usage,
+      usageByModel,
+      options,
+    );
+    if (failures.length) outcome.result.error = `${failures.length} photographs failed`;
+    onProgress?.({ stage: 'done', findings: outcome.result.insights.length });
+
+    return {
+      ...outcome,
+      timings: { photoPassMs, editorMs, totalMs: Date.now() - started },
+      editor: { candidates: capped.length, removed: edited.removed, failed: edited.failed },
+    };
+  }
+
+  /**
+   * Apply "say each thing once" across photographs.
+   *
+   * Fails open: if the editor errors, or names an id that does not exist,
+   * every affected finding is kept. A repeat is a nuisance; a real finding
+   * silently removed is a wrong report.
+   */
+  private async removeRepeats(
+    insights: PropertyInsight[],
+    photos: PhotoRef[],
+    perPhoto: Map<string, PhotoPassResult>,
+    usage: VisionUsage,
+    usageByModel: UsageByModel,
+  ): Promise<{ insights: PropertyInsight[]; removed: number; failed: boolean }> {
+    if (!this.provider.dedupe || insights.length < 2) {
+      return { insights, removed: 0, failed: false };
+    }
+
+    const photoNumber = new Map(photos.map((p, i) => [p.id, i + 1]));
+    const shortId = new Map(insights.map((insight, i) => [`f${i + 1}`, insight]));
+    const lines = [...shortId].map(([id, insight]) => {
+      const photoId = insight.evidence[0].photoId;
+      return JSON.stringify({
+        id,
+        photo: photoNumber.get(photoId),
+        scene: perPhoto.get(photoId)?.scene ?? '',
+        category: insight.category,
+        severity: insight.severity,
+        confidence: insight.confidence,
+        title: insight.title,
+        observed: insight.evidence[0].observed,
+      });
+    });
+
+    try {
+      const response = await this.provider.dedupe({
+        systemPrompt: EDITOR_SYSTEM_PROMPT,
+        findings: `${insights.length} findings from ${photos.length} photographs, one per line:\n\n${lines.join('\n')}`,
+      });
+      addUsage(usage, response.usage);
+      addUsageFor(usageByModel, response.model, response.usage);
+
+      const remove = new Set<PropertyInsight>();
+      for (const { id, of } of response.duplicates) {
+        const duplicate = shortId.get(id);
+        const kept = shortId.get(of);
+        // Never remove a finding in favour of one that is itself being removed
+        // or does not exist — that is how a chain of "duplicates" loses the thing.
+        if (!duplicate || !kept || duplicate === kept || remove.has(kept)) continue;
+        remove.add(duplicate);
+      }
+      return {
+        insights: insights.filter((i) => !remove.has(i)),
+        removed: remove.size,
+        failed: false,
+      };
+    } catch (error) {
+      if (error instanceof UnusableResponseError) {
+        addUsage(usage, error.usage);
+        addUsageFor(usageByModel, error.model, error.usage);
+      }
+      console.warn('⚠️ [photo-analyst] Editor failed; keeping every finding:', error);
+      return { insights, removed: 0, failed: true };
+    }
   }
 
   /**
@@ -128,6 +342,7 @@ export class PhotoAnalyst {
 
     const manifest = buildManifest(photos);
     const usage = emptyUsage();
+    const usageByModel: UsageByModel = {};
     const failures: Array<{ category: string; error: string }> = [];
     const assessments: CategoryAssessment[] = [];
     const insights: PropertyInsight[] = [];
@@ -163,6 +378,7 @@ export class PhotoAnalyst {
         continue;
       }
       addUsage(usage, outcome.response.usage);
+      addUsageFor(usageByModel, item.agent.model ?? DEFAULT_CATEGORY_MODEL, outcome.response.usage);
       const list = runsByCategory.get(item.agent.category) ?? [];
       list.push(outcome.response.result);
       runsByCategory.set(item.agent.category, list);
@@ -172,7 +388,7 @@ export class PhotoAnalyst {
       this.collect(agent, runsByCategory.get(agent.category) ?? [], photos, assessments, insights, failures);
     }
 
-    return this.assemble(addressRequestId, photos, agents, assessments, insights, failures, usage, options);
+    return this.assemble(addressRequestId, photos, agents.length, assessments, insights, failures, usage, usageByModel, options);
   }
 
   /** Fallback for providers without native batch support: same requests, run one at a time. */
@@ -222,6 +438,7 @@ export class PhotoAnalyst {
             error: 'no_photos',
           },
           usage: emptyUsage(),
+          usageByModel: {},
           failures: [],
         },
       };
@@ -290,11 +507,13 @@ export class PhotoAnalyst {
   private assemble(
     addressRequestId: string,
     photos: PhotoRef[],
-    agents: ExpertAgent[],
+    /** How many independent units of work there were — agents or photographs. */
+    units: number,
     assessments: CategoryAssessment[],
     insights: PropertyInsight[],
     failures: Array<{ category: string; error: string }>,
     usage: VisionUsage,
+    usageByModel: UsageByModel,
     options: AnalyseOptions,
   ): AnalyseOutcome {
     insights.sort((a, b) => severityRank(b.severity) - severityRank(a.severity));
@@ -307,7 +526,7 @@ export class PhotoAnalyst {
     insights.push(...capped);
 
     const status: CreatePropertyInsightsResultInput['status'] =
-      failures.length === 0 ? 'completed' : failures.length < agents.length ? 'partial' : 'failed';
+      failures.length === 0 ? 'completed' : failures.length < units ? 'partial' : 'failed';
 
     return {
       result: {
@@ -325,6 +544,7 @@ export class PhotoAnalyst {
         error: failures.length ? `${failures.length} categories failed` : undefined,
       },
       usage,
+      usageByModel,
       failures,
     };
   }
@@ -443,6 +663,88 @@ function emptySummary(headline: string): InsightsSummary {
     counts: { critical: 0, warning: 0, info: 0, good: 0 },
     estimatedCostRange: null,
   };
+}
+
+/** Run `fn` over every item with at most `limit` in flight, refilling as each finishes. */
+async function pooled<T>(
+  items: T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<void>,
+): Promise<void> {
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next;
+      next += 1;
+      await fn(items[index], index);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+}
+
+/**
+ * Category assessments for the per-photo path, derived from its findings.
+ *
+ * The category path gets these from each specialist. Here nothing is asked to
+ * write them, so they are computed: the rating follows the worst finding, and
+ * a category that was looked at and produced nothing is recorded as sound
+ * rather than as not visible.
+ */
+function deriveAssessments(
+  insights: PropertyInsight[],
+  photos: PhotoRef[],
+  perPhoto: Map<string, PhotoPassResult>,
+  model: string,
+): CategoryAssessment[] {
+  return INSIGHT_CATEGORIES.map((category) => {
+    const found = insights.filter((i) => i.category === category);
+    const seenIn = photos.filter((p) => perPhoto.get(p.id)?.visible.includes(category)).length;
+    const provenance = { runs: 1, agreement: 1, photosConsidered: Math.max(seenIn, found.length) };
+
+    if (found.length === 0) {
+      return seenIn === 0
+        ? {
+            category,
+            model,
+            rating: 'not_visible' as const,
+            confidence: 'high' as const,
+            summary: 'This category is not visible in the supplied photographs.',
+            provenance,
+          }
+        : {
+            category,
+            model,
+            rating: 'good' as const,
+            confidence: 'medium' as const,
+            summary: `Visible in ${seenIn} photograph${seenIn === 1 ? '' : 's'}; nothing a buyer needs to act on.`,
+            provenance,
+          };
+    }
+
+    const has = (severity: InsightSeverity) => found.some((i) => i.severity === severity);
+    const positives = found.filter((i) => i.severity === 'good').length;
+    const rating = has('critical')
+      ? ('poor' as const)
+      : has('warning')
+        ? ('fair' as const)
+        : positives > found.length / 2
+          ? ('excellent' as const)
+          : ('good' as const);
+    const confidence = found.every((i) => i.confidence === 'high')
+      ? ('high' as const)
+      : found.some((i) => i.confidence === 'low')
+        ? ('low' as const)
+        : ('medium' as const);
+
+    return {
+      category,
+      model,
+      rating,
+      confidence,
+      summary: `${found.length} finding${found.length === 1 ? '' : 's'}: ${found.map((i) => i.title).join('; ')}.`,
+      provenance,
+    };
+  });
 }
 
 async function inBatches<T>(

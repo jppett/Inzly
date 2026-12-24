@@ -13,6 +13,13 @@ import { fullPermitContext } from './permit-context.js';
 
 export const DEFAULT_SUMMARY_MODEL = 'claude-opus-5';
 
+export interface SummaryUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+}
+
 export interface SummaryAgentOptions {
   apiKey?: string;
   model?: string;
@@ -46,6 +53,14 @@ export class SummaryAgent {
     insights: PropertyInsightsResult,
     permits: PermitHistoryResult | null,
   ): Promise<CreatePropertySummaryResultInput> {
+    return (await this.summariseWithUsage(insights, permits)).result;
+  }
+
+  /** As `summarise`, also reporting what the call consumed, for pricing a run. */
+  async summariseWithUsage(
+    insights: PropertyInsightsResult,
+    permits: PermitHistoryResult | null,
+  ): Promise<{ result: CreatePropertySummaryResultInput; usage: SummaryUsage }> {
     const findingsJson = JSON.stringify(
       insights.insights.map((i) => ({
         id: i.id,
@@ -110,7 +125,15 @@ export class SummaryAgent {
       throw new Error(`Summary agent output failed validation: ${parsed.error.message}`);
     }
 
-    return this.buildResult(parsed.data, insights);
+    return {
+      result: this.buildResult(parsed.data, insights),
+      usage: {
+        inputTokens: response.usage.input_tokens ?? 0,
+        outputTokens: response.usage.output_tokens ?? 0,
+        cacheReadTokens: response.usage.cache_read_input_tokens ?? 0,
+        cacheWriteTokens: response.usage.cache_creation_input_tokens ?? 0,
+      },
+    };
   }
 
   private buildResult(

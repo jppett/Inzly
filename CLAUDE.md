@@ -56,7 +56,10 @@ is exactly what this setup replaced.
 Agent that synthesises them runs once per property on `claude-opus-5`, text
 only. Ingestion-time work (category analysis) goes through the Batch API;
 a property view reads the precomputed `PropertySummaryResult` — no model call
-in that path. Read
+in that path. A per-photo path (`PHOTO_ANALYSIS_MODE=per-photo`: one
+`claude-haiku-5-5` call per photograph, then a de-duplicating editor) exists
+for speed and cost but is off by default until it is scored against the
+reviewer's notes. Read
 [docs/SPEED_AND_COST.md](docs/SPEED_AND_COST.md) before changing either tier.
 
 **Permits.** `permits-fetcher` puts building permits on record, and the photo
